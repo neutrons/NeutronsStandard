@@ -98,7 +98,8 @@ pyyaml = "*"
 h2 = ">=4.3.0"            # Known vulnerability in <4.3.0
 brotli = ">=1.2.0"
 urllib3 = ">=2.6.3"       # Known vulnerability in <2.6.3
-filelock = ">=3.20.3"     # Known vulnerability in <3.20.3
+filelock = ">=4.3.0"      # CVE-2026-1443xx/1444xx series in <4.3.0
+semver = ">=3.1.3"        # CVE-2026-140095 (via anaconda-auth)
 virtualenv = ">=21.7.13"  # PYSEC-2026-4011..4014; hatch>=1.18.1 supports virtualenv 21 (pypa/hatch#2193)
 cryptography = ">=46.0.5" # CVE-2026-26007
 pillow = ">=13.0.0"

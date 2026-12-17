@@ -114,12 +114,16 @@ def _filter_to_base(user: Dict[str, Any], base: Dict[str, Any]) -> tuple[Dict[st
     flat_base = _flatten(base)
 
     removed = flat_user.keys() - flat_base.keys()
+
+    #  Filter out customizations that match default.
     overridden = {path for path in flat_user.keys() & flat_base.keys() if flat_user[path] != flat_base[path]}
 
     kept: Dict[str, Any] = {}
     for path in overridden:
         _set_nested(kept, path, flat_user[path])
-    return kept, sorted(".".join(map(str, path)) for path in removed)
+
+    dropped = sorted([".".join(map(str, path)) for path in removed])
+    return kept, dropped
 
 
 # `~user` values whose user doesn't exist, so the warning is logged once rather than on every read
