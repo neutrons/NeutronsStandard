@@ -86,28 +86,40 @@ def merge_dicts(d1: Dict[str, Any], d2: Dict[str, Any]) -> Dict[str, Any]:
     return d1
 
 
-def _filter_to_base(user: Dict[str, Any], base: Dict[str, Any], prefix: str = "") -> tuple[Dict[str, Any], list[str]]:
-    """Keep the `user` keys that `base` still has with a different value; return them and the dotted keys dropped.
-
-    Values equal to the default are left out so later default changes reach the user.
-    """
-    kept, dropped = {}, []
-    for key, value in user.items():
-        path = f"{prefix}{key}"
-        if key not in base:
-            dropped.append(path)
-        elif not isinstance(base[key], dict):
-            if value != base[key]:
-                kept[key] = value
-        elif isinstance(value, dict):
-            sub_kept, sub_dropped = _filter_to_base(value, base[key], f"{path}.")
-            if sub_kept:
-                kept[key] = sub_kept
-            dropped += sub_dropped
+def _flatten(values: Dict[str, Any], prefix: tuple[Any, ...] = ()) -> Dict[tuple[Any, ...], Any]:
+    """Flatten nested dicts into one level, keyed by the path of keys to each leaf value."""
+    flat: Dict[tuple[Any, ...], Any] = {}
+    for key, value in values.items():
+        if isinstance(value, dict):
+            flat.update(_flatten(value, (*prefix, key)))
         else:
-            # the default became a section: the old scalar no longer fits
-            dropped.append(path)
-    return kept, dropped
+            flat[(*prefix, key)] = value
+    return flat
+
+
+def _set_nested(config: Dict[str, Any], path: tuple[Any, ...], value: Any) -> None:
+    """Set `value` at the key path `path` in `config`, creating the sections on the way."""
+    for key in path[:-1]:
+        config = config.setdefault(key, {})
+    config[path[-1]] = value
+
+
+def _filter_to_base(user: Dict[str, Any], base: Dict[str, Any]) -> tuple[Dict[str, Any], list[str]]:
+    """Keep the `user` values that override a key `base` still has; return them and the dotted keys removed.
+
+    A user value equal to the default is left out so later default changes reach the user.
+    A key whose default changed between a value and a section is removed.
+    """
+    flat_user = _flatten(user)
+    flat_base = _flatten(base)
+
+    removed = flat_user.keys() - flat_base.keys()
+    overridden = {path for path in flat_user.keys() & flat_base.keys() if flat_user[path] != flat_base[path]}
+
+    kept: Dict[str, Any] = {}
+    for path in overridden:
+        _set_nested(kept, path, flat_user[path])
+    return kept, sorted(".".join(map(str, path)) for path in removed)
 
 
 # `~user` values whose user doesn't exist, so the warning is logged once rather than on every read
@@ -472,22 +484,27 @@ class _Config:
         user_home = self._user_home()
         user_yml_path = user_home / f"{Spec.client_package_name}-user.yml"
         # only overrides are stored: everything else comes from application.yml when the file is merged on top
-        user_yml = {
-            "application": {"version": self.package_version()},
-            "environment": f"{Spec.client_package_name}-user",
-        }
+        user_yml: Dict[str, Any] = {}
 
         if user_yml_path.exists():
             with Resource.open("application.yml", "r") as f:
-                base = merge_dicts(_load_yml(f), user_yml)  # the stamped keys count as known
+                application_yml = _load_yml(f)
             with open(user_yml_path, "r") as f:
-                overrides, dropped = _filter_to_base(_load_yml(f), base)
-            if dropped:
+                old_user_yml = _load_yml(f)
+            # the version and environment name are written fresh below: don't carry them over or report them removed
+            if isinstance(old_user_yml.get("application"), dict):
+                old_user_yml["application"].pop("version", None)
+            old_user_yml.pop("environment", None)
+
+            user_yml, removed = _filter_to_base(old_user_yml, application_yml)
+            if removed:
                 self._logger.warning(
-                    f"Removed user configuration keys that are no longer in application.yml: {', '.join(dropped)}"
+                    f"Removed user configuration keys that are no longer in application.yml: {', '.join(removed)}"
                     " (the previous file is archived)"
                 )
-            user_yml = merge_dicts(overrides, user_yml)
+
+        user_yml.setdefault("application", {})["version"] = self.package_version()
+        user_yml["environment"] = f"{Spec.client_package_name}-user"
 
         with open(user_yml_path, "w") as f:
             yaml.dump(user_yml, f, default_flow_style=False)

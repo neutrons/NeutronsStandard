@@ -442,6 +442,19 @@ def test_swap_to_user_yml_carries_over_user_values():
             assert not Config.exists("removed_section")
 
 
+def test_filter_to_base():
+    base = {"a": {"b": 1, "c": 2}, "d": 3, "e": {"f": 4}, "g": 5}
+    user = {
+        "a": {"b": 10, "c": 2, "old": 0},  # override kept, default left out, unknown removed
+        "d": {"now": "a section"},  # the default is a value now: removed
+        "e": "was a section",  # the default is a section now: removed
+        "gone": {"x": 1},  # removed
+    }
+    kept, removed = config_module._filter_to_base(user, base)
+    assert kept == {"a": {"b": 10}}
+    assert removed == ["a.old", "d.now", "e", "gone.x"]
+
+
 def test_swap_to_user_yml_same_version_no_archive():
     with TemporaryDirectory(prefix=Resource.get_path("outputs/")) as tmp_path:
         with mock.patch(f"{package_name}.config.Path.home") as mock_home:
