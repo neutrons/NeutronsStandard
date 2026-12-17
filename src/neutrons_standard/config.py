@@ -86,6 +86,46 @@ def merge_dicts(d1: Dict[str, Any], d2: Dict[str, Any]) -> Dict[str, Any]:
     return d1
 
 
+def _flatten(values: Dict[str, Any], prefix: tuple[Any, ...] = ()) -> Dict[tuple[Any, ...], Any]:
+    """Flatten nested dicts into one level, keyed by the path of keys to each leaf value."""
+    flat: Dict[tuple[Any, ...], Any] = {}
+    for key, value in values.items():
+        if isinstance(value, dict):
+            flat.update(_flatten(value, (*prefix, key)))
+        else:
+            flat[(*prefix, key)] = value
+    return flat
+
+
+def _set_nested(config: Dict[str, Any], path: tuple[Any, ...], value: Any) -> None:
+    """Set `value` at the key path `path` in `config`, creating the sections on the way."""
+    for key in path[:-1]:
+        config = config.setdefault(key, {})
+    config[path[-1]] = value
+
+
+def _filter_to_base(user: Dict[str, Any], base: Dict[str, Any]) -> tuple[Dict[str, Any], list[str]]:
+    """Keep the `user` values that override a key `base` still has; return them and the dotted keys removed.
+
+    A user value equal to the default is left out so later default changes reach the user.
+    A key whose default changed between a value and a section is removed.
+    """
+    flat_user = _flatten(user)
+    flat_base = _flatten(base)
+
+    removed = flat_user.keys() - flat_base.keys()
+
+    #  Filter out customizations that match default.
+    overridden = {path for path in flat_user.keys() & flat_base.keys() if flat_user[path] != flat_base[path]}
+
+    kept: Dict[str, Any] = {}
+    for path in overridden:
+        _set_nested(kept, path, flat_user[path])
+
+    dropped = sorted([".".join(map(str, path)) for path in removed])
+    return kept, dropped
+
+
 # `~user` values whose user doesn't exist, so the warning is logged once rather than on every read
 _unknown_homes: set[str] = set()
 
@@ -396,8 +436,10 @@ class _Config:
         if (user_home / f"{Spec.client_package_name}-user.yml").exists():
             with open(str(user_home / f"{Spec.client_package_name}-user.yml"), "r") as f:
                 application_yml = _load_yml(f)
-            version = application_yml.get("application", {"version": None})["version"]
-            return version
+            application = application_yml.get("application")
+            if not isinstance(application, dict):
+                return None
+            return application.get("version")
         else:
             return None
 
@@ -411,11 +453,18 @@ class _Config:
                 user_home.mkdir(parents=True, exist_ok=True)
 
             # check if -user.yml exists
-            if self.get_user_yml_version_disk() != self.package_version():
+            user_yml_version = self.get_user_yml_version_disk()
+            if user_yml_version != self.package_version():
                 # if the version is not the same, then we need to archive the old one
-                if self.get_user_yml_version_disk() is not None:
+                if user_yml_version is not None:
                     self._logger.warning(
-                        "The user configuration file is out of date. A new configuration file will be generated."
+                        "The user configuration file is out of date. It will be archived and regenerated, "
+                        "keeping your overrides of keys still in application.yml."
+                    )
+                elif (user_home / f"{Spec.client_package_name}-user.yml").exists():
+                    self._logger.warning(
+                        "The user configuration file has no `application.version`. It will be archived and "
+                        "regenerated, keeping your overrides of keys still in application.yml."
                     )
                 # archive the old -user.yml
                 self.archive_user_yml()
@@ -435,25 +484,34 @@ class _Config:
             self.load_env(str(user_home / f"{Spec.client_package_name}-user.yml"))
 
     def _generate_user_yml(self) -> None:
-        """Generate a default application config in the user's home dir."""
+        """Write the user config: the version stamp plus the old user overrides that `application.yml` still has."""
         user_home = self._user_home()
-        # copy commented out application.yml as -user.yml
-        # read the application.yml as a dict from resources
-        application_yml = None
-        with Resource.open("application.yml", "r") as f:
-            application_yml = _load_yml(f)
+        user_yml_path = user_home / f"{Spec.client_package_name}-user.yml"
+        # only overrides are stored: everything else comes from application.yml when the file is merged on top
+        user_yml: Dict[str, Any] = {}
 
-        if application_yml.get("application") is None:
-            application_yml["application"] = {}
-        application_yml["application"]["version"] = self.package_version()
-        application_yml["environment"] = f"{Spec.client_package_name}-user"
+        if user_yml_path.exists():
+            with Resource.open("application.yml", "r") as f:
+                application_yml = _load_yml(f)
+            with open(user_yml_path, "r") as f:
+                old_user_yml = _load_yml(f)
+            # the version and environment name are written fresh below: don't carry them over or report them removed
+            if isinstance(old_user_yml.get("application"), dict):
+                old_user_yml["application"].pop("version", None)
+            old_user_yml.pop("environment", None)
 
-        # convert the dict back to a yaml string
-        application_yml_str = yaml.dump(application_yml, default_flow_style=False)
+            user_yml, removed = _filter_to_base(old_user_yml, application_yml)
+            if removed:
+                self._logger.warning(
+                    f"Removed user configuration keys that are no longer in application.yml: {', '.join(removed)}"
+                    " (the previous file is archived)"
+                )
 
-        # write the application.yml to the user home as -user.yml
-        with open(user_home / f"{Spec.client_package_name}-user.yml", "w") as f:
-            f.write(application_yml_str)
+        user_yml.setdefault("application", {})["version"] = self.package_version()
+        user_yml["environment"] = f"{Spec.client_package_name}-user"
+
+        with open(user_yml_path, "w") as f:
+            yaml.dump(user_yml, f, default_flow_style=False)
 
     def get_current_env(self) -> str:
         if self.env is not None:
